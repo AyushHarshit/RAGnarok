@@ -1,11 +1,12 @@
 import json
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 
 from config.settings import get_settings
 from models.schemas import AskRequest, AskResponse, SourceChunk
 from services.llm import generate, generate_stream
+from services.rate_limit import limiter
 from services.vectorstore import search
 
 router = APIRouter(tags=["ask"])
@@ -29,7 +30,8 @@ def _build_context(hits) -> tuple[list[tuple[str, str]], list[SourceChunk]]:
 
 
 @router.post("/ask", response_model=AskResponse)
-async def ask(payload: AskRequest):
+@limiter.limit(lambda: get_settings().RATE_LIMIT_ASK)
+async def ask(request: Request, payload: AskRequest):
     settings = get_settings()
     question = payload.question.strip()
     if not question:

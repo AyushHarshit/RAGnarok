@@ -1,118 +1,54 @@
-# RAGnarok — Backend
+# RAGnarok — Backend (lightweight branch)
 
-Retrieval-Augmented Generation backend. Fully local. No paid APIs.
+Cloud-deployable RAG backend. Free-tier only.
 
-**Stack:** FastAPI · LangChain text splitter · FAISS · SentenceTransformers · Ollama
+**Stack:** FastAPI · LangChain text splitter · Pinecone · HuggingFace Inference · Groq · slowapi
+
+> **Note:** This branch (`lightweight`) replaces the local-only stack
+> (FAISS / SentenceTransformers / Ollama) with cloud APIs so the app fits in
+> Render's 512 MB free tier. The `main` branch keeps the local-dev version.
 
 ---
 
 ## What it does
 
 - `POST /upload` — accept up to 5 PDF / CSV / TXT / JSON / Markdown files per
-  user, chunk them, embed with SentenceTransformers, and store the vectors in
-  a per-user FAISS index.
-- `POST /ask` — embed the user's question, retrieve top-k chunks (default 4)
-  from that user's index, build a grounded prompt, and call Ollama for the
-  answer. Supports streaming via SSE.
-- `GET /documents/{user_id}` — list document IDs uploaded by a user.
+  user, chunk them, embed via HuggingFace Inference, and upsert into a
+  per-user Pinecone namespace.
+- `POST /ask` — embed the question via HF, query Pinecone for top-k chunks,
+  build a grounded prompt, stream the answer from Groq (Llama 3.1 8B Instant
+  by default).
+- `GET /documents/{user_id}` — list document IDs for a user.
 - `GET /health` — health check.
 
-Per-chunk metadata records `user_id`, `document_id`, and `filename`. Each user
-gets a separate FAISS index on disk, so users cannot see each other's data.
+Per-chunk metadata records `user_id`, `document_id`, and `filename`. Each
+user gets a separate Pinecone namespace → strict isolation.
 
 ---
 
-## Prerequisites
+## Required free accounts
 
-1. **Python 3.10+**
-2. **[Ollama](https://ollama.com/)** — runs the LLM locally.
+| Service | URL | What you need |
+|---|---|---|
+| **Pinecone** | https://app.pinecone.io | Index `ragnarok`, dim **384**, metric **cosine**, serverless `us-east-1`. Generate an API key. |
+| **Groq** | https://console.groq.com | API key. |
+| **HuggingFace** | https://huggingface.co/settings/tokens | Read-scope access token. |
 
-### Install Ollama
-
-macOS / Linux:
-
-```bash
-curl -fsSL https://ollama.com/install.sh | sh
-```
-
-Or download from [ollama.com/download](https://ollama.com/download).
-
-### Pull a model
-
-```bash
-ollama pull mistral
-# or
-ollama pull llama3
-```
-
-Make sure `ollama serve` is running (the installer launches it as a service on
-macOS; on Linux you may need to run `ollama serve` manually in another shell).
-
-Test it:
-
-```bash
-ollama run mistral "Hello"
-```
+(Render and Vercel signups happen at deploy time — both via GitHub OAuth, no card required.)
 
 ---
 
-## Setup
+## Local setup (against the cloud APIs)
 
 ```bash
 cd ragnarok-backend
-python -m venv .venv
-source .venv/bin/activate            # Windows: .venv\Scripts\activate
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env                 # tweak if you want a different model
-```
-
-The first run will download the SentenceTransformers model
-(`all-MiniLM-L6-v2`, ~80 MB) into your local HuggingFace cache.
-
----
-
-## Run
-
-```bash
+cp .env.example .env       # fill in GROQ_API_KEY, HF_API_TOKEN, PINECONE_API_KEY
 uvicorn main:app --reload --port 8000
 ```
 
-Open [http://localhost:8000/docs](http://localhost:8000/docs) for interactive
-Swagger UI.
-
----
-
-## API
-
-### `POST /upload`
-
-`multipart/form-data`:
-
-- `user_id` (string, required)
-- `files` (one or more PDF/CSV/TXT, max 5 per user total)
-
-```bash
-curl -X POST http://localhost:8000/upload \
-  -F "user_id=alice" \
-  -F "files=@./mydoc.pdf" \
-  -F "files=@./notes.txt"
-```
-
-### `POST /ask`
-
-`application/json`:
-
-```json
-{
-  "user_id": "alice",
-  "question": "What did the report say about Q3 revenue?",
-  "top_k": 4,
-  "stream": false
-}
-```
-
-When `stream: true`, the response is `text/event-stream` with three event
-types: `sources`, `token`, `done` (and `error` on failure).
+Open http://localhost:8000/docs for Swagger.
 
 ---
 
@@ -120,14 +56,54 @@ types: `sources`, `token`, `done` (and `error` on failure).
 
 | Var | Default | Purpose |
 |---|---|---|
-| `MODEL_NAME` | `mistral` | Ollama model tag |
-| `EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | SentenceTransformers model |
-| `OLLAMA_BASE_URL` | `http://localhost:11434` | Where Ollama is listening |
+| `GROQ_API_KEY` | _(required)_ | Groq API key |
+| `GROQ_MODEL` | `llama-3.1-8b-instant` | Groq model — see [Groq docs](https://console.groq.com/docs/models) for current options |
+| `HF_API_TOKEN` | _(required)_ | HuggingFace access token |
+| `HF_EMBED_URL` | `…all-MiniLM-L6-v2…` | HF Inference URL — must match Pinecone index dimension |
+| `PINECONE_API_KEY` | _(required)_ | Pinecone API key |
+| `PINECONE_INDEX` | `ragnarok` | Pinecone index name (dim must match `HF_EMBED_URL` model) |
+| `PINECONE_NAMESPACE_PREFIX` | `""` | Optional prefix for shared indexes |
 | `MAX_FILES_PER_USER` | `5` | Hard cap |
-| `CHUNK_SIZE` | `500` | Approx tokens per chunk (×4 chars) |
+| `CHUNK_SIZE` | `500` | Approx tokens per chunk |
 | `CHUNK_OVERLAP` | `50` | Approx token overlap |
 | `TOP_K` | `4` | Default retrieval depth |
-| `ALLOWED_ORIGINS` | `http://localhost:5173,...` | CORS allowlist |
+| `RATE_LIMIT_UPLOAD` | `10/minute` | slowapi per-user limit on `/upload` |
+| `RATE_LIMIT_ASK` | `30/minute` | slowapi per-user limit on `/ask` |
+| `ALLOWED_ORIGINS` | `http://localhost:5173,…` | CORS allowlist (add your Vercel URL when deploying) |
+
+---
+
+## Tests
+
+```bash
+pytest -q
+```
+
+External services are stubbed: Pinecone is replaced with an in-memory fake,
+embeddings with a deterministic hash-based stub, and Groq is mocked at the
+router level. Tests run in ~1s and don't touch any cloud quota.
+
+---
+
+## Deploying to Render (free tier)
+
+1. Push this branch to GitHub.
+2. https://render.com → New → **Web Service** → connect the repo.
+3. Settings:
+   - **Root directory:** `ragnarok-backend`
+   - **Runtime:** Python 3
+   - **Build command:** `pip install -r requirements.txt`
+   - **Start command:** `uvicorn main:app --host 0.0.0.0 --port $PORT`
+4. **Environment variables:** add every key from `.env.example` (real values
+   from your provider dashboards). Make sure `ALLOWED_ORIGINS` includes your
+   Vercel URL once you have one.
+5. Deploy. First boot pulls deps; subsequent restarts are quick.
+
+> **Cold starts.** Render's free tier sleeps after 15 minutes idle; the
+> first request after that takes 30–60s while the dyno wakes up. Combine
+> with HuggingFace Inference cold start (5–20s) and the worst-case first
+> request can be ~90s. The frontend shows a "warming up" banner after 5s of
+> silence.
 
 ---
 
@@ -141,13 +117,14 @@ ragnarok-backend/
 │   ├── upload.py
 │   └── ask.py
 ├── services/
-│   ├── embeddings.py
-│   ├── vectorstore.py
-│   ├── llm.py
-│   └── ingestion.py
+│   ├── embeddings.py     # HF Inference
+│   ├── vectorstore.py    # Pinecone
+│   ├── llm.py            # Groq
+│   ├── ingestion.py      # tempfile streaming + extraction
+│   └── rate_limit.py     # slowapi limiter (per user_id, fallback IP)
 ├── models/schemas.py
 ├── utils/
-│   ├── file_loader.py
+│   ├── file_loader.py    # PDF/CSV/TXT/JSON/Markdown
 │   └── text_splitter.py
 ├── tests/
 │   ├── test_upload.py
@@ -155,24 +132,3 @@ ragnarok-backend/
 ├── requirements.txt
 └── .env.example
 ```
-
----
-
-## Tests
-
-```bash
-pytest -q
-```
-
-The Ollama call in `/ask` is mocked, so tests run without a live Ollama
-server. Tests use a temp directory for the vector store, so they don't touch
-your real `vectorstore/` folder.
-
----
-
-## Notes on grounding
-
-The system prompt instructs the model to answer **only** from the supplied
-context and to reply *"I don't know based on the provided documents."* when
-the answer isn't there. Sources (filenames) are returned alongside the answer
-so the user can verify.

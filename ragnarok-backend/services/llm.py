@@ -1,8 +1,7 @@
-import json
-from typing import AsyncIterator, Iterator
+from functools import lru_cache
+from typing import AsyncIterator
 
-import httpx
-import requests
+from openai import APIError, APITimeoutError, AsyncOpenAI, OpenAI, RateLimitError
 
 from config.settings import get_settings
 
@@ -16,67 +15,103 @@ SYSTEM_PROMPT = (
 )
 
 
-def build_prompt(question: str, context_blocks: list[tuple[str, str]]) -> str:
-    """context_blocks: list of (filename, text) tuples."""
+def build_messages(
+    question: str, context_blocks: list[tuple[str, str]]
+) -> list[dict]:
+    """Return a Groq/OpenAI chat messages array. context_blocks: (filename, text)."""
     context = "\n\n".join(
         f"[Source: {name}]\n{text}" for name, text in context_blocks
     )
-    return (
-        f"{SYSTEM_PROMPT}\n\n"
-        f"Context:\n{context}\n\n"
-        f"Question: {question}\n\n"
-        f"Answer:"
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": f"Context:\n{context}\n\nQuestion: {question}",
+        },
+    ]
+
+
+# Kept for any old callers / tests that imported it. Equivalent to messages flattened.
+def build_prompt(question: str, context_blocks: list[tuple[str, str]]) -> str:
+    msgs = build_messages(question, context_blocks)
+    return f"{msgs[0]['content']}\n\n{msgs[1]['content']}"
+
+
+def _require_key() -> str:
+    settings = get_settings()
+    if not settings.GROQ_API_KEY:
+        raise RuntimeError(
+            "GROQ_API_KEY is not set. Add it to .env or your deployment env."
+        )
+    return settings.GROQ_API_KEY
+
+
+@lru_cache
+def _sync_client() -> OpenAI:
+    settings = get_settings()
+    return OpenAI(
+        api_key=_require_key(),
+        base_url=settings.GROQ_BASE_URL,
+        timeout=settings.GROQ_TIMEOUT_SECS,
+    )
+
+
+def _async_client() -> AsyncOpenAI:
+    settings = get_settings()
+    return AsyncOpenAI(
+        api_key=_require_key(),
+        base_url=settings.GROQ_BASE_URL,
+        timeout=settings.GROQ_TIMEOUT_SECS,
     )
 
 
 def generate(question: str, context_blocks: list[tuple[str, str]]) -> str:
     settings = get_settings()
-    prompt = build_prompt(question, context_blocks)
-    url = f"{settings.OLLAMA_BASE_URL}/api/generate"
-    payload = {
-        "model": settings.MODEL_NAME,
-        "prompt": prompt,
-        "stream": False,
-        "options": {"temperature": 0.2},
-    }
+    messages = build_messages(question, context_blocks)
     try:
-        resp = requests.post(url, json=payload, timeout=300)
-        resp.raise_for_status()
-    except requests.RequestException as e:
+        resp = _sync_client().chat.completions.create(
+            model=settings.GROQ_MODEL,
+            messages=messages,
+            temperature=0.2,
+            stream=False,
+        )
+    except RateLimitError as e:
         raise RuntimeError(
-            f"Failed to reach Ollama at {settings.OLLAMA_BASE_URL}. "
-            f"Is `ollama serve` running and the model `{settings.MODEL_NAME}` pulled? "
+            f"Groq rate limit hit. Free tier is ~30 RPM / 14,400 RPD. "
             f"Underlying error: {e}"
         ) from e
+    except (APITimeoutError, APIError) as e:
+        raise RuntimeError(f"Groq request failed: {e}") from e
 
-    data = resp.json()
-    return (data.get("response") or "").strip()
+    choice = resp.choices[0] if resp.choices else None
+    if not choice or not choice.message or not choice.message.content:
+        return ""
+    return choice.message.content.strip()
 
 
 async def generate_stream(
     question: str, context_blocks: list[tuple[str, str]]
 ) -> AsyncIterator[str]:
     settings = get_settings()
-    prompt = build_prompt(question, context_blocks)
-    url = f"{settings.OLLAMA_BASE_URL}/api/generate"
-    payload = {
-        "model": settings.MODEL_NAME,
-        "prompt": prompt,
-        "stream": True,
-        "options": {"temperature": 0.2},
-    }
-    async with httpx.AsyncClient(timeout=None) as client:
-        async with client.stream("POST", url, json=payload) as resp:
-            resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                if not line:
-                    continue
-                try:
-                    chunk = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                token = chunk.get("response", "")
-                if token:
-                    yield token
-                if chunk.get("done"):
-                    break
+    messages = build_messages(question, context_blocks)
+    client = _async_client()
+    try:
+        stream = await client.chat.completions.create(
+            model=settings.GROQ_MODEL,
+            messages=messages,
+            temperature=0.2,
+            stream=True,
+        )
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            token = getattr(delta, "content", None)
+            if token:
+                yield token
+    except RateLimitError as e:
+        raise RuntimeError(f"Groq rate limit hit: {e}") from e
+    except (APITimeoutError, APIError) as e:
+        raise RuntimeError(f"Groq stream failed: {e}") from e
+    finally:
+        await client.close()

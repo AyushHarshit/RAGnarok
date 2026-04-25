@@ -1,15 +1,18 @@
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile, status
 
 from config.settings import get_settings
 from models.schemas import UploadResponse
 from services.ingestion import ingest_files
+from services.rate_limit import limiter
 from services.vectorstore import count_user_documents, list_user_documents
 
 router = APIRouter(tags=["upload"])
 
 
 @router.post("/upload", response_model=UploadResponse)
+@limiter.limit(lambda: get_settings().RATE_LIMIT_UPLOAD)
 async def upload(
+    request: Request,
     user_id: str = Form(...),
     files: list[UploadFile] = File(...),
 ) -> UploadResponse:

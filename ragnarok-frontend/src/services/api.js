@@ -2,7 +2,9 @@ import axios from 'axios';
 
 const baseURL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
 
-export const api = axios.create({ baseURL });
+// 90s timeout to absorb Render free-tier cold starts (~30–60s) plus
+// HuggingFace Inference cold starts (~5–20s).
+export const api = axios.create({ baseURL, timeout: 90_000 });
 
 export async function uploadFiles(userId, files) {
   const form = new FormData();

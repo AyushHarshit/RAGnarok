@@ -7,6 +7,7 @@ export default function ChatBox({ userId, hasDocuments, onError }) {
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [useStream, setUseStream] = useState(true);
+  const [warmingUp, setWarmingUp] = useState(false);
   const scrollerRef = useRef(null);
 
   useEffect(() => {
@@ -15,6 +16,17 @@ export default function ChatBox({ userId, hasDocuments, onError }) {
       behavior: 'smooth',
     });
   }, [messages]);
+
+  // If a request hasn't produced output within 5s, show a warming-up notice.
+  // Render free tier sleeps after 15min idle; cold start can take up to ~60s.
+  useEffect(() => {
+    if (!busy) {
+      setWarmingUp(false);
+      return;
+    }
+    const t = setTimeout(() => setWarmingUp(true), 5000);
+    return () => clearTimeout(t);
+  }, [busy]);
 
   async function send() {
     const q = input.trim();
@@ -99,6 +111,13 @@ export default function ChatBox({ userId, hasDocuments, onError }) {
           stream
         </label>
       </div>
+
+      {warmingUp && (
+        <div className="warming-banner">
+          ⏳ Backend is warming up — first request after idle can take up to a
+          minute on the free tier.
+        </div>
+      )}
 
       <div className="chat-scroll" ref={scrollerRef}>
         {messages.length === 0 && (

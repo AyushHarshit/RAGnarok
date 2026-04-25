@@ -45,3 +45,24 @@ def test_ask_no_documents_returns_idk(client):
     body = r.json()
     assert body["sources"] == []
     assert "I don't know" in body["answer"]
+
+
+def test_rate_limit_returns_429(monkeypatch):
+    monkeypatch.setenv("RATE_LIMIT_ASK", "3/minute")
+    from config.settings import get_settings
+
+    get_settings.cache_clear()
+
+    from fastapi.testclient import TestClient
+
+    from main import create_app
+
+    with TestClient(create_app()) as c:
+        body = {"user_id": "rl_user", "question": "hello?"}
+        statuses = [c.post("/ask", json=body).status_code for _ in range(4)]
+
+    assert statuses[:3] == [200, 200, 200], statuses
+    assert statuses[3] == 429, statuses
+
+    monkeypatch.setenv("RATE_LIMIT_ASK", "10000/minute")
+    get_settings.cache_clear()

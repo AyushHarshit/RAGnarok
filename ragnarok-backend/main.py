@@ -2,9 +2,13 @@ import logging
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
+from slowapi import _rate_limit_exceeded_handler
 
 from config.settings import get_settings
 from routers import ask, upload
+from services.rate_limit import limiter
 
 logging.basicConfig(
     level=logging.INFO,
@@ -16,9 +20,13 @@ def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(
         title="RAGnarok Backend",
-        description="RAGnarok — local RAG service using FAISS + SentenceTransformers + Ollama.",
-        version="1.0.0",
+        description="RAGnarok — cloud RAG service using Pinecone + HF Inference + Groq.",
+        version="2.0.0",
     )
+
+    app.state.limiter = limiter
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+    app.add_middleware(SlowAPIMiddleware)
 
     app.add_middleware(
         CORSMiddleware,
@@ -35,8 +43,9 @@ def create_app() -> FastAPI:
     def health() -> dict:
         return {
             "status": "ok",
-            "model": settings.MODEL_NAME,
-            "embedding_model": settings.EMBEDDING_MODEL,
+            "llm_model": settings.GROQ_MODEL,
+            "vector_store": "pinecone",
+            "embedding_provider": "huggingface",
         }
 
     @app.get("/", tags=["meta"])

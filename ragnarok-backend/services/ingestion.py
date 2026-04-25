@@ -1,3 +1,4 @@
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -24,19 +25,23 @@ def _validate_extension(filename: str) -> str:
     return ext
 
 
-def _save_upload(user_id: str, upload: UploadFile) -> Path:
-    settings = get_settings()
-    safe_user = "".join(c for c in user_id if c.isalnum() or c in ("-", "_"))
-    user_dir = settings.upload_path / safe_user
-    user_dir.mkdir(parents=True, exist_ok=True)
-    target = user_dir / f"{uuid.uuid4().hex}_{Path(upload.filename).name}"
-    with target.open("wb") as f:
+def _spool_to_tempfile(upload: UploadFile, suffix: str) -> Path:
+    """Stream the upload to a temp file and return its path.
+
+    Pinecone is the source of truth; we just need the bytes on disk briefly so
+    the existing path-based loaders (PDF/CSV/JSON) can read them.
+    """
+    tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+    try:
         while True:
             chunk = upload.file.read(1024 * 1024)
             if not chunk:
                 break
-            f.write(chunk)
-    return target
+            tmp.write(chunk)
+        tmp.flush()
+    finally:
+        tmp.close()
+    return Path(tmp.name)
 
 
 async def ingest_files(user_id: str, files: list[UploadFile]) -> list[UploadedFileInfo]:
@@ -63,35 +68,42 @@ async def ingest_files(user_id: str, files: list[UploadFile]) -> list[UploadedFi
 
     results: list[UploadedFileInfo] = []
     for upload in files:
-        saved_path = _save_upload(user_id, upload)
+        ext = Path(upload.filename or "").suffix.lower()
+        tmp_path = _spool_to_tempfile(upload, ext)
         try:
-            text = load_document(saved_path)
-        except Exception as e:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Failed to read '{upload.filename}': {e}",
-            ) from e
+            try:
+                text = load_document(tmp_path)
+            except Exception as e:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Failed to read '{upload.filename}': {e}",
+                ) from e
 
-        if not text.strip():
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"No extractable text in '{upload.filename}'.",
-            )
+            if not text.strip():
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"No extractable text in '{upload.filename}'.",
+                )
 
-        chunks = split_text(text, settings.CHUNK_SIZE, settings.CHUNK_OVERLAP)
-        document_id = uuid.uuid4().hex
-        n = add_chunks(
-            user_id=user_id,
-            document_id=document_id,
-            filename=upload.filename or saved_path.name,
-            chunks=chunks,
-        )
-        results.append(
-            UploadedFileInfo(
+            chunks = split_text(text, settings.CHUNK_SIZE, settings.CHUNK_OVERLAP)
+            document_id = uuid.uuid4().hex
+            n = add_chunks(
+                user_id=user_id,
                 document_id=document_id,
-                filename=upload.filename or saved_path.name,
-                chunks=n,
+                filename=upload.filename or tmp_path.name,
+                chunks=chunks,
             )
-        )
+            results.append(
+                UploadedFileInfo(
+                    document_id=document_id,
+                    filename=upload.filename or tmp_path.name,
+                    chunks=n,
+                )
+            )
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     return results

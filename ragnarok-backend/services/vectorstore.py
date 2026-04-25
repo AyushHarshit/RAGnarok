@@ -1,13 +1,25 @@
-import json
-import threading
-from dataclasses import asdict, dataclass
-from pathlib import Path
+import logging
+import re
+import time
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any
 
-import faiss
-import numpy as np
+from pinecone import Pinecone
 
 from config.settings import get_settings
-from services.embeddings import embed_query, embed_texts, embedding_dim
+from services.embeddings import embed_query, embed_texts
+
+log = logging.getLogger(__name__)
+
+# Pinecone hard limit is 40 KB metadata per vector. Leave headroom for
+# filename, document_id, chunk_index, user_id, plus JSON overhead.
+_TEXT_METADATA_BUDGET = 35_000
+
+_NAMESPACE_RE = re.compile(r"[^a-zA-Z0-9_-]")
+
+_DOC_CACHE_TTL = 60.0
+_doc_cache: dict[str, tuple[float, list[str]]] = {}
 
 
 @dataclass
@@ -19,72 +31,43 @@ class ChunkMetadata:
     text: str
 
 
-_locks: dict[str, threading.Lock] = {}
-_locks_guard = threading.Lock()
+@dataclass
+class SearchHit:
+    score: float
+    metadata: ChunkMetadata
 
 
-def _user_lock(user_id: str) -> threading.Lock:
-    with _locks_guard:
-        lock = _locks.get(user_id)
-        if lock is None:
-            lock = threading.Lock()
-            _locks[user_id] = lock
-        return lock
-
-
-def _user_dir(user_id: str) -> Path:
+@lru_cache
+def _index():
     settings = get_settings()
-    safe = "".join(c for c in user_id if c.isalnum() or c in ("-", "_"))
+    if not settings.PINECONE_API_KEY:
+        raise RuntimeError(
+            "PINECONE_API_KEY is not set. Add it to .env or your deployment env."
+        )
+    pc = Pinecone(api_key=settings.PINECONE_API_KEY)
+    return pc.Index(settings.PINECONE_INDEX)
+
+
+def _namespace(user_id: str) -> str:
+    settings = get_settings()
+    safe = _NAMESPACE_RE.sub("_", user_id).strip("_")
     if not safe:
-        raise ValueError("Invalid user_id")
-    p = settings.vectorstore_path / safe
-    p.mkdir(parents=True, exist_ok=True)
-    return p
+        raise ValueError("Invalid user_id (no allowed characters)")
+    prefix = settings.PINECONE_NAMESPACE_PREFIX
+    return f"{prefix}{safe}" if prefix else safe
 
 
-def _index_path(user_id: str) -> Path:
-    return _user_dir(user_id) / "index.faiss"
+def _truncate(text: str, limit: int = _TEXT_METADATA_BUDGET) -> str:
+    if len(text.encode("utf-8")) <= limit:
+        return text
+    while len(text.encode("utf-8")) > limit:
+        text = text[: max(0, len(text) - 1024)]
+    return text
 
 
-def _meta_path(user_id: str) -> Path:
-    return _user_dir(user_id) / "meta.json"
-
-
-def _load_index(user_id: str) -> tuple[faiss.Index, list[ChunkMetadata]]:
-    idx_path = _index_path(user_id)
-    meta_path = _meta_path(user_id)
-
-    if idx_path.exists() and meta_path.exists():
-        index = faiss.read_index(str(idx_path))
-        raw = json.loads(meta_path.read_text(encoding="utf-8"))
-        metas = [ChunkMetadata(**m) for m in raw]
-        return index, metas
-
-    dim = embedding_dim()
-    # Inner product on normalized vectors == cosine similarity
-    index = faiss.IndexFlatIP(dim)
-    return index, []
-
-
-def _save_index(user_id: str, index: faiss.Index, metas: list[ChunkMetadata]) -> None:
-    faiss.write_index(index, str(_index_path(user_id)))
-    _meta_path(user_id).write_text(
-        json.dumps([asdict(m) for m in metas], ensure_ascii=False),
-        encoding="utf-8",
-    )
-
-
-def list_user_documents(user_id: str) -> list[str]:
-    with _user_lock(user_id):
-        _, metas = _load_index(user_id)
-        seen: dict[str, str] = {}
-        for m in metas:
-            seen.setdefault(m.document_id, m.filename)
-        return list(seen.keys())
-
-
-def count_user_documents(user_id: str) -> int:
-    return len(list_user_documents(user_id))
+def _to_list(vec: Any) -> list[float]:
+    tolist = getattr(vec, "tolist", None)
+    return tolist() if callable(tolist) else list(vec)
 
 
 def add_chunks(
@@ -95,42 +78,114 @@ def add_chunks(
 ) -> int:
     if not chunks:
         return 0
+
     vectors = embed_texts(chunks)
-    with _user_lock(user_id):
-        index, metas = _load_index(user_id)
-        index.add(vectors)
-        for i, text in enumerate(chunks):
-            metas.append(
-                ChunkMetadata(
-                    user_id=user_id,
-                    document_id=document_id,
-                    filename=filename,
-                    chunk_index=i,
-                    text=text,
-                )
-            )
-        _save_index(user_id, index, metas)
+    ns = _namespace(user_id)
+
+    items: list[dict[str, Any]] = []
+    for i, text in enumerate(chunks):
+        items.append(
+            {
+                "id": f"{document_id}:{i}",
+                "values": _to_list(vectors[i]),
+                "metadata": {
+                    "user_id": user_id,
+                    "document_id": document_id,
+                    "filename": filename,
+                    "chunk_index": i,
+                    "text": _truncate(text),
+                },
+            }
+        )
+
+    idx = _index()
+    BATCH = 100
+    for start in range(0, len(items), BATCH):
+        idx.upsert(vectors=items[start : start + BATCH], namespace=ns)
+
+    _doc_cache.pop(ns, None)
     return len(chunks)
 
 
-@dataclass
-class SearchHit:
-    score: float
-    metadata: ChunkMetadata
-
-
 def search(user_id: str, query: str, top_k: int) -> list[SearchHit]:
-    with _user_lock(user_id):
-        index, metas = _load_index(user_id)
-        if index.ntotal == 0 or not metas:
-            return []
-        q = np.array([embed_query(query)], dtype="float32")
-        k = min(top_k, index.ntotal)
-        scores, ids = index.search(q, k)
+    ns = _namespace(user_id)
+    qvec = _to_list(embed_query(query))
+    idx = _index()
+    try:
+        res = idx.query(
+            namespace=ns,
+            vector=qvec,
+            top_k=top_k,
+            include_metadata=True,
+        )
+    except Exception as e:
+        log.exception("Pinecone query failed: %s", e)
+        return []
+
+    matches = getattr(res, "matches", None)
+    if matches is None and isinstance(res, dict):
+        matches = res.get("matches", [])
+    matches = matches or []
 
     hits: list[SearchHit] = []
-    for score, idx in zip(scores[0].tolist(), ids[0].tolist()):
-        if idx < 0 or idx >= len(metas):
+    for m in matches:
+        md = getattr(m, "metadata", None)
+        if md is None and isinstance(m, dict):
+            md = m.get("metadata") or {}
+        md = md or {}
+        score = getattr(m, "score", None)
+        if score is None and isinstance(m, dict):
+            score = m.get("score")
+        try:
+            meta = ChunkMetadata(
+                user_id=md.get("user_id", user_id),
+                document_id=md.get("document_id", ""),
+                filename=md.get("filename", ""),
+                chunk_index=int(md.get("chunk_index", 0)),
+                text=md.get("text", ""),
+            )
+        except Exception:
             continue
-        hits.append(SearchHit(score=float(score), metadata=metas[idx]))
+        hits.append(SearchHit(score=float(score or 0.0), metadata=meta))
     return hits
+
+
+def list_user_documents(user_id: str) -> list[str]:
+    """Distinct document_ids in this user's namespace.
+
+    Pinecone Starter has no native distinct op — we list vector IDs and parse
+    the `{document_id}:{chunk_index}` prefix. Cached in-process for 60s.
+    """
+    ns = _namespace(user_id)
+    now = time.time()
+    cached = _doc_cache.get(ns)
+    if cached and now - cached[0] < _DOC_CACHE_TTL:
+        return cached[1]
+
+    idx = _index()
+    seen: set[str] = set()
+    try:
+        for page in idx.list(namespace=ns):
+            ids = page if isinstance(page, list) else list(page)
+            for vid in ids:
+                if isinstance(vid, dict):
+                    vid = vid.get("id", "")
+                if isinstance(vid, str) and ":" in vid:
+                    seen.add(vid.split(":", 1)[0])
+    except Exception as e:
+        log.warning("Pinecone list failed for namespace %s: %s", ns, e)
+
+    docs = sorted(seen)
+    _doc_cache[ns] = (now, docs)
+    return docs
+
+
+def count_user_documents(user_id: str) -> int:
+    return len(list_user_documents(user_id))
+
+
+def reset_caches() -> None:
+    _doc_cache.clear()
+    cc = getattr(_index, "cache_clear", None)
+    if callable(cc):
+        cc()

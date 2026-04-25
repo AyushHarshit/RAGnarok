@@ -1,208 +1,98 @@
-# RAGnarok — Setup Guide
+# RAGnarok — Setup Guide (`lightweight` branch)
 
-Step-by-step instructions to get the project running from scratch.
+This guide is for the **cloud-backed** version of RAGnarok on the
+`lightweight` branch. For the local-only version (Ollama + SentenceTransformers
++ FAISS) check out the `main` branch and follow its `SETUP.md` instead.
 
 ---
 
 ## Prerequisites
 
-Make sure the following are installed on your machine before you begin.
-
-| Tool       | Minimum Version | Check with            | Install                                                                 |
-| ---------- | --------------- | --------------------- | ----------------------------------------------------------------------- |
-| **Python** | 3.10+           | `python3 --version`   | [python.org](https://www.python.org/downloads/) or `brew install python` |
-| **Node.js**| 18+             | `node --version`      | [nodejs.org](https://nodejs.org/) or `brew install node`                |
-| **npm**    | 9+              | `npm --version`       | Bundled with Node.js                                                    |
-| **Git**    | any             | `git --version`       | [git-scm.com](https://git-scm.com/)                                    |
-| **Ollama** | latest          | `ollama --version`    | See Step 1 below                                                        |
-
-**Hardware recommendations:**
-- At least **8 GB RAM** (the `mistral` model alone uses ~4.4 GB)
-- ~10 GB free disk space (model weights + Python dependencies + embeddings model)
+| Tool | Min version | Check | Install |
+|---|---|---|---|
+| Python | 3.10+ | `python3 --version` | [python.org](https://www.python.org/downloads/) or `brew install python` |
+| Node.js | 18+ | `node --version` | [nodejs.org](https://nodejs.org/) or `brew install node` |
+| Git | any | `git --version` | [git-scm.com](https://git-scm.com/) |
 
 ---
 
-## Step 1 — Install Ollama
+## Step 1 — Create the three free accounts
 
-Ollama runs LLMs locally on your machine. It is the inference engine this project depends on.
+### 1.1 Pinecone
 
-**macOS (Homebrew):**
+1. Sign up at [app.pinecone.io](https://app.pinecone.io).
+2. **Create Index**:
+   - Name: `ragnarok`
+   - Dimensions: **384**
+   - Metric: **cosine**
+   - Type: **Serverless**, AWS, **us-east-1** (only free option).
+3. Go to **API Keys** → copy the key.
 
-```bash
-brew install ollama
-brew services start ollama
-```
+### 1.2 Groq
 
-**macOS / Linux (script):**
+1. Sign up at [console.groq.com](https://console.groq.com).
+2. Go to **API Keys** → create one → copy.
 
-```bash
-curl -fsSL https://ollama.com/install.sh | sh
-ollama serve            # start the server (runs on port 11434)
-```
+### 1.3 HuggingFace
 
-**Windows:**
-
-Download the installer from [ollama.com/download](https://ollama.com/download).
-
-### Pull a model
-
-```bash
-ollama pull mistral
-```
-
-This downloads the Mistral 7B model (~4.4 GB). You only need to do this once.
-
-> **Want a different model?** `llama3` also works — just update `MODEL_NAME` in the backend `.env` file (Step 3).
-
-### Verify Ollama is working
-
-```bash
-ollama list              # should show "mistral:latest"
-ollama run mistral "ping"   # should return a short response
-```
+1. Sign up at [huggingface.co](https://huggingface.co).
+2. **Settings → Access Tokens** → create token with **Read** scope.
 
 ---
 
-## Step 2 — Clone the repository
-
-```bash
-git clone <your-repo-url>
-cd <project-folder>
-```
-
-You should see this structure:
-
-```
-.
-├── README.md
-├── SETUP.md            ← you are here
-├── ragnarok-backend/        # FastAPI + LangChain + FAISS + Ollama
-└── ragnarok-frontend/       # React (Vite) + Axios
-```
-
----
-
-## Step 3 — Set up the backend
-
-Open a terminal and run:
+## Step 2 — Backend
 
 ```bash
 cd ragnarok-backend
-```
-
-### 3.1 Create a Python virtual environment
-
-```bash
 python3 -m venv .venv
-source .venv/bin/activate        # macOS / Linux
-# .venv\Scripts\activate         # Windows (PowerShell)
-```
-
-### 3.2 Install Python dependencies
-
-```bash
+source .venv/bin/activate           # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-```
-
-This installs FastAPI, LangChain, FAISS, SentenceTransformers, PyTorch, and other packages. It may take a few minutes on a fresh install.
-
-### 3.3 Create the environment file
-
-```bash
 cp .env.example .env
 ```
 
-The defaults work out of the box. Here's what each variable controls:
+Edit `.env` and paste your three keys:
 
-| Variable            | Default                      | Description                                           |
-| ------------------- | ---------------------------- | ----------------------------------------------------- |
-| `MODEL_NAME`        | `mistral`                    | Ollama model to use for answering questions            |
-| `EMBEDDING_MODEL`   | `all-MiniLM-L6-v2`          | SentenceTransformers model for generating embeddings   |
-| `OLLAMA_BASE_URL`   | `http://localhost:11434`     | URL where Ollama is running                            |
-| `UPLOAD_DIR`        | `./uploads`                  | Where uploaded files are stored                        |
-| `VECTORSTORE_DIR`   | `./vectorstore`              | Where FAISS vector indexes are stored                  |
-| `MAX_FILES_PER_USER` | `5`                         | Max documents a user can upload                        |
-| `CHUNK_SIZE`        | `500`                        | Character count per text chunk                         |
-| `CHUNK_OVERLAP`     | `50`                         | Overlap between consecutive chunks                     |
-| `TOP_K`             | `4`                          | Number of context chunks retrieved per question        |
-| `ALLOWED_ORIGINS`   | `http://localhost:5173,...`   | CORS allowed origins (comma-separated)                 |
+```env
+GROQ_API_KEY=...
+HF_API_TOKEN=...
+PINECONE_API_KEY=...
+```
 
-### 3.4 Start the backend server
+Run:
 
 ```bash
 uvicorn main:app --reload --port 8000
 ```
 
-You should see:
-
-```
-INFO:     Uvicorn running on http://127.0.0.1:8000
-INFO:     Application startup complete.
-```
-
-> **Note:** The first request may be slow because the SentenceTransformers embedding model (`all-MiniLM-L6-v2`, ~90 MB) is downloaded automatically on first use.
-
-### Verify the backend
-
-- Health check: [http://localhost:8000/health](http://localhost:8000/health)
-- Interactive API docs: [http://localhost:8000/docs](http://localhost:8000/docs)
+- Health: http://localhost:8000/health
+- Docs:   http://localhost:8000/docs
 
 ---
 
-## Step 4 — Set up the frontend
+## Step 3 — Frontend
 
-Open a **new terminal** (keep the backend running) and run:
+In a new terminal:
 
 ```bash
 cd ragnarok-frontend
-```
-
-### 4.1 Install Node dependencies
-
-```bash
 npm install
-```
-
-### 4.2 Create the environment file
-
-```bash
 cp .env.example .env
-```
-
-This sets the backend API URL:
-
-| Variable              | Default                  | Description                  |
-| --------------------- | ------------------------ | ---------------------------- |
-| `VITE_API_BASE_URL`   | `http://localhost:8000`  | Backend server URL           |
-
-### 4.3 Start the frontend dev server
-
-```bash
 npm run dev
 ```
 
-You should see:
-
-```
-VITE v5.x.x  ready in XXX ms
-
-  ➜  Local:   http://localhost:5173/
-```
+Open http://localhost:5173.
 
 ---
 
-## Step 5 — Use the app
+## Step 4 — Use the app
 
-1. Open [http://localhost:5173](http://localhost:5173) in your browser.
-2. **Upload documents** — drag or select up to 5 PDF, CSV, TXT, JSON, or Markdown files.
-3. **Ask questions** — type a question in the chat box and press Enter.
-4. **View answers** — responses stream in token-by-token with source filenames and relevant snippets cited below each answer.
+1. Upload up to 5 PDF / CSV / TXT / JSON / Markdown files.
+2. Ask questions in the chat box.
+3. Watch answers stream in with source citations.
 
 ---
 
-## Running tests
-
-The backend has automated tests with Ollama calls mocked (no running model required):
+## Tests
 
 ```bash
 cd ragnarok-backend
@@ -210,52 +100,76 @@ source .venv/bin/activate
 pytest -q
 ```
 
+External services are stubbed — tests run in ~1s without touching any cloud
+quota.
+
 ---
 
-## Quick-start cheat sheet
+## Deploying for free
 
-If you've done the setup before and just want to run everything fast:
+### 4.1 Render (backend)
 
-```bash
-# Terminal 1 — make sure Ollama is running
-brew services start ollama       # or: ollama serve
+1. Push the `lightweight` branch to GitHub.
+2. https://render.com → New → **Web Service** → connect repo.
+3. Settings:
+   - **Branch:** `lightweight`
+   - **Root directory:** `ragnarok-backend`
+   - **Runtime:** Python 3
+   - **Build command:** `pip install -r requirements.txt`
+   - **Start command:** `uvicorn main:app --host 0.0.0.0 --port $PORT`
+4. **Environment**: copy every value from your `.env` into the Render env
+   var UI. Set `ALLOWED_ORIGINS=http://localhost:5173,https://YOUR_VERCEL_URL`
+   once you have the Vercel URL from step 4.2.
 
-# Terminal 2 — backend
-cd ragnarok-backend
-source .venv/bin/activate
-uvicorn main:app --reload --port 8000
+### 4.2 Vercel (frontend)
 
-# Terminal 3 — frontend
-cd ragnarok-frontend
-npm run dev
-```
+1. https://vercel.com → New Project → import the repo.
+2. Settings:
+   - **Branch:** `lightweight`
+   - **Root directory:** `ragnarok-frontend`
+   - **Framework preset:** Vite (auto-detected)
+   - **Environment variables:** `VITE_API_BASE_URL=https://YOUR_RENDER_URL`
+3. Deploy.
 
-Then open [http://localhost:5173](http://localhost:5173).
+After both are deployed, go back to Render and update `ALLOWED_ORIGINS` to
+include your `https://*.vercel.app` URL, then trigger a redeploy.
+
+---
+
+## Cold-start expectations on the free tier
+
+| Service | Cold start | When it happens |
+|---|---|---|
+| Render free dyno | 30–60s | After 15 min idle |
+| HuggingFace Inference | 5–20s | If the model has been idle ~hours |
+| Pinecone | <1s warm, ~10s if paused | Index pauses after 7 days of zero queries |
+| Groq | <1s | Doesn't really go cold |
+
+The frontend shows a "warming up" banner after 5s of waiting on a request.
 
 ---
 
 ## Troubleshooting
 
-| Problem                                    | Fix                                                                                         |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------- |
-| `ollama: command not found`                | Install Ollama (Step 1)                                                                      |
-| `Error: connect ECONNREFUSED :11434`       | Ollama server isn't running — run `brew services start ollama` or `ollama serve`             |
-| `model "mistral" not found`               | Pull the model: `ollama pull mistral`                                                        |
-| Backend crashes on startup                 | Make sure the venv is activated and all dependencies are installed                            |
-| CORS errors in the browser console         | Verify `ALLOWED_ORIGINS` in backend `.env` includes `http://localhost:5173`                   |
-| Frontend shows "Network Error"             | Confirm the backend is running on port 8000 and `VITE_API_BASE_URL` is set correctly          |
-| First query is very slow                   | Normal — the embedding model downloads on first use (~90 MB). Subsequent queries are faster   |
-| `No module named 'xyz'`                   | Activate the venv: `source .venv/bin/activate`, then `pip install -r requirements.txt`        |
+| Problem | Fix |
+|---|---|
+| `PINECONE_API_KEY is not set` | Confirm `.env` has the key, re-run uvicorn |
+| `ValueError: Vector dimension X does not match the dimension of the index Y` | Index dim ≠ embedding dim. Recreate index with **dim=384** for `all-MiniLM-L6-v2`. |
+| HF returns 503 repeatedly | Free tier model is loading — retry happens automatically (3 attempts, 2/4/8s backoff). If it persists, the model may be down on HF; check status. |
+| `RateLimitExceeded: 30 per 1 minute` | You're hitting the slowapi limit. Either raise `RATE_LIMIT_ASK` in `.env` or wait. |
+| Browser CORS error after deploy | Add your Vercel URL to `ALLOWED_ORIGINS` on Render and redeploy. |
+| Frontend "Network Error" | Check `VITE_API_BASE_URL` matches the Render URL. Render URLs change if the service is recreated. |
 
 ---
 
-## Tech stack overview
+## Tech stack
 
-| Layer      | Technology                                                  |
-| ---------- | ----------------------------------------------------------- |
-| LLM        | Ollama (Mistral 7B) — runs fully local                      |
-| Embeddings | SentenceTransformers (`all-MiniLM-L6-v2`)                   |
-| Vector DB  | FAISS (CPU) — per-user isolated indexes                     |
-| Backend    | FastAPI + LangChain + Python                                |
-| Frontend   | React 18 + Vite + Axios                                     |
+| Layer | Tech |
+|---|---|
+| LLM | Groq (Llama 3.1 8B Instant) |
+| Embeddings | HuggingFace Inference (`all-MiniLM-L6-v2`, 384-d) |
+| Vector DB | Pinecone Serverless (per-user namespace) |
+| Backend | FastAPI + slowapi + Python 3.10+ |
+| Frontend | React 18 + Vite + Axios |
 | File types | PDF (pypdf), CSV (pandas), TXT, JSON (incl. JSON Lines), Markdown |
+| Hosting | Render (backend) + Vercel (frontend) |

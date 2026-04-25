@@ -299,6 +299,16 @@ textarea:focus {
   color: var(--error-text);
 }
 
+.warming-banner {
+  background: #1f2937;
+  color: #fde68a;
+  border: 1px solid #b45309;
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+
 .footer {
   text-align: center;
   padding-top: 8px;
